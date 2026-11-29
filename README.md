@@ -19,6 +19,15 @@ uvicorn app.main:app --reload
 
 Documentación interactiva local: `http://127.0.0.1:8000/docs`.
 
+Si falta el email o la contraseña inicial tiene menos de 16 caracteres, el servicio no arranca y muestra el motivo.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
 ## API
 
 - `POST /auth/login` con JSON `{"email":"...", "password":"..."}`. Devuelve una cookie HttpOnly de sesión.
@@ -34,7 +43,7 @@ Contraseñas con Argon2; tokens de sesión aleatorios; en SQLite solo se conserv
 ### Bloqueadores para producción
 
 - Control CSRF de operaciones con cookie y política CORS estricta.
-- Límites de intentos de acceso y auditoría.
+- Auditoría de accesos. El límite de intentos (5 fallos en 15 min por IP y por email) es en memoria: con varios procesos o reinicios habría que moverlo a un almacén compartido.
 - Administración segura de usuarios/roles y recuperación de cuentas.
 - Migraciones, copias de seguridad cifradas y despliegue HTTPS.
 - Pruebas de seguridad y aislamiento multiempresa.

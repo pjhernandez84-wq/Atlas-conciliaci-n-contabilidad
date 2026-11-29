@@ -1,9 +1,12 @@
 """Atlas accounting: minimal local authentication and company-scoping prototype."""
 import hashlib
+import logging
 import os
 import secrets
 import sqlite3
+import threading
 import time
+from collections import defaultdict, deque
 from contextlib import contextmanager
 
 from argon2 import PasswordHasher
@@ -14,7 +17,13 @@ from pydantic import BaseModel
 DB_PATH = os.getenv("ATLAS_DB_PATH", "atlas.db")
 COOKIE_SECURE = os.getenv("ATLAS_COOKIE_SECURE", "true").lower() == "true"
 SESSION_TTL = 8 * 3600
+MAX_FAILED_LOGINS = 5
+FAILED_LOGIN_WINDOW = 15 * 60
 ph = PasswordHasher()
+# Hash ficticio: se verifica cuando el email no existe para que el tiempo de
+# respuesta no revele qué emails están registrados.
+DUMMY_HASH = ph.hash(secrets.token_urlsafe(32))
+logger = logging.getLogger("atlas")
 app = FastAPI(title="Atlas Contabilidad (prototipo)")
 
 
@@ -41,8 +50,17 @@ def init_db():
         users_count = con.execute("SELECT count(*) FROM users").fetchone()[0]
         email = os.getenv("ATLAS_BOOTSTRAP_EMAIL", "").strip().lower()
         password = os.getenv("ATLAS_BOOTSTRAP_PASSWORD", "")
-        if users_count == 0 and email and len(password) >= 16:
-            con.execute("INSERT INTO users (email,password_hash) VALUES (?,?)", (email, ph.hash(password)))
+        if users_count > 0:
+            return
+        if not email and not password:
+            logger.warning("No hay usuarios y no se ha configurado ATLAS_BOOTSTRAP_EMAIL/ATLAS_BOOTSTRAP_PASSWORD: nadie podrá iniciar sesión.")
+            return
+        if not email:
+            raise RuntimeError("Falta ATLAS_BOOTSTRAP_EMAIL para crear el primer usuario.")
+        if len(password) < 16:
+            raise RuntimeError("ATLAS_BOOTSTRAP_PASSWORD debe tener 16 caracteres o más.")
+        con.execute("INSERT INTO users (email,password_hash) VALUES (?,?)", (email, ph.hash(password)))
+        logger.info("Usuario inicial creado: %s", email)
 
 
 @app.on_event("startup")
@@ -53,6 +71,43 @@ def startup():
 class Credentials(BaseModel):
     email: str
     password: str
+
+
+class LoginLimiter:
+    """Limita intentos fallidos por IP y por email (en memoria; un solo proceso)."""
+
+    def __init__(self, max_failures: int, window: int):
+        self.max_failures = max_failures
+        self.window = window
+        self._failures = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def _prune(self, key, now):
+        attempts = self._failures[key]
+        while attempts and attempts[0] <= now - self.window:
+            attempts.popleft()
+        if not attempts:
+            del self._failures[key]
+        return attempts
+
+    def blocked(self, *keys) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            return any(len(self._prune(k, now)) >= self.max_failures for k in keys)
+
+    def fail(self, *keys):
+        now = time.monotonic()
+        with self._lock:
+            for k in keys:
+                self._failures[k].append(now)
+
+    def reset(self, *keys):
+        with self._lock:
+            for k in keys:
+                self._failures.pop(k, None)
+
+
+login_limiter = LoginLimiter(MAX_FAILED_LOGINS, FAILED_LOGIN_WINDOW)
 
 
 def token_digest(token: str):
@@ -77,15 +132,22 @@ def health():
 
 
 @app.post("/auth/login")
-def login(credentials: Credentials, response: Response):
+def login(credentials: Credentials, request: Request, response: Response):
+    email = credentials.email.strip().lower()
+    keys = (f"ip:{request.client.host if request.client else 'unknown'}", f"email:{email}")
+    if login_limiter.blocked(*keys):
+        raise HTTPException(429, "Demasiados intentos fallidos. Inténtalo más tarde.")
     with db() as con:
-        row = con.execute("SELECT id,password_hash FROM users WHERE email=?", (credentials.email.strip().lower(),)).fetchone()
+        row = con.execute("SELECT id,password_hash FROM users WHERE email=?", (email,)).fetchone()
         try:
-            valid = bool(row) and ph.verify(row["password_hash"], credentials.password)
+            # Siempre se verifica un hash, exista o no el usuario.
+            valid = ph.verify(row["password_hash"] if row else DUMMY_HASH, credentials.password) and bool(row)
         except (VerifyMismatchError, VerificationError):
             valid = False
         if not valid:
+            login_limiter.fail(*keys)
             raise HTTPException(401, "Credenciales incorrectas")
+        login_limiter.reset(f"email:{email}")
         token = secrets.token_urlsafe(48)
         con.execute("INSERT INTO sessions VALUES (?,?,?)", (token_digest(token), row["id"], int(time.time()) + SESSION_TTL))
     response.set_cookie("atlas_session", token, max_age=SESSION_TTL, httponly=True, secure=COOKIE_SECURE, samesite="strict", path="/")
