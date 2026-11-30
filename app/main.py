@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import time
 from collections import defaultdict, deque
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError
@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, Request, Response, Depends
 from pydantic import BaseModel
 
 DB_PATH = os.getenv("ATLAS_DB_PATH", "atlas.db")
-COOKIE_SECURE = os.getenv("ATLAS_COOKIE_SECURE", "true").lower() == "true"
+COOKIE_SECURE = os.getenv("ATLAS_COOKIE_SECURE", "true").strip().lower() not in ("false", "0", "no", "off")
 SESSION_TTL = 8 * 3600
 MAX_FAILED_LOGINS = 5
 FAILED_LOGIN_WINDOW = 15 * 60
@@ -24,7 +24,15 @@ ph = PasswordHasher()
 # respuesta no revele qué emails están registrados.
 DUMMY_HASH = ph.hash(secrets.token_urlsafe(32))
 logger = logging.getLogger("atlas")
-app = FastAPI(title="Atlas Contabilidad (prototipo)")
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    init_db()
+    yield
+
+
+app = FastAPI(title="Atlas Contabilidad (prototipo)", lifespan=lifespan)
 
 
 @contextmanager
@@ -39,6 +47,10 @@ def db():
         connection.close()
 
 
+def purge_expired_sessions(con):
+    con.execute("DELETE FROM sessions WHERE expires_at<=?", (int(time.time()),))
+
+
 def init_db():
     with db() as con:
         con.executescript("""
@@ -47,6 +59,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS memberships (user_id INTEGER NOT NULL REFERENCES users(id), company_id INTEGER NOT NULL REFERENCES companies(id), role TEXT NOT NULL CHECK(role IN ('admin','accountant','viewer')), PRIMARY KEY(user_id,company_id));
         CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires_at INTEGER NOT NULL);
         """)
+        purge_expired_sessions(con)
         users_count = con.execute("SELECT count(*) FROM users").fetchone()[0]
         email = os.getenv("ATLAS_BOOTSTRAP_EMAIL", "").strip().lower()
         password = os.getenv("ATLAS_BOOTSTRAP_PASSWORD", "")
@@ -61,11 +74,6 @@ def init_db():
             raise RuntimeError("ATLAS_BOOTSTRAP_PASSWORD debe tener 16 caracteres o más.")
         con.execute("INSERT INTO users (email,password_hash) VALUES (?,?)", (email, ph.hash(password)))
         logger.info("Usuario inicial creado: %s", email)
-
-
-@app.on_event("startup")
-def startup():
-    init_db()
 
 
 class Credentials(BaseModel):
@@ -148,6 +156,9 @@ def login(credentials: Credentials, request: Request, response: Response):
             login_limiter.fail(*keys)
             raise HTTPException(401, "Credenciales incorrectas")
         login_limiter.reset(f"email:{email}")
+        if ph.check_needs_rehash(row["password_hash"]):
+            con.execute("UPDATE users SET password_hash=? WHERE id=?", (ph.hash(credentials.password), row["id"]))
+        purge_expired_sessions(con)
         token = secrets.token_urlsafe(48)
         con.execute("INSERT INTO sessions VALUES (?,?,?)", (token_digest(token), row["id"], int(time.time()) + SESSION_TTL))
     response.set_cookie("atlas_session", token, max_age=SESSION_TTL, httponly=True, secure=COOKIE_SECURE, samesite="strict", path="/")

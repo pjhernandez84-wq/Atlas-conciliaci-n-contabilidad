@@ -11,7 +11,7 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-Configura variables de entorno `ATLAS_BOOTSTRAP_EMAIL` y `ATLAS_BOOTSTRAP_PASSWORD` (16 caracteres o más) antes del primer inicio. Para pruebas locales HTTP configura `ATLAS_COOKIE_SECURE=false`; en producción debe ser `true` y usarse HTTPS. No subas tus contraseñas a GitHub. Luego:
+Configura variables de entorno `ATLAS_BOOTSTRAP_EMAIL` y `ATLAS_BOOTSTRAP_PASSWORD` (16 caracteres o más) antes del primer inicio. Para pruebas locales HTTP configura `ATLAS_COOKIE_SECURE=false` (también vale `0`, `no` u `off`); en producción debe ser `true` y usarse HTTPS. No subas tus contraseñas a GitHub. Luego:
 
 ```bash
 uvicorn app.main:app --reload

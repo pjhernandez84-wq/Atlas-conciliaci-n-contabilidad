@@ -92,3 +92,40 @@ def test_bootstrap_incompleto_falla_al_arrancar(tmp_path, monkeypatch, email, pa
     monkeypatch.setenv("ATLAS_BOOTSTRAP_PASSWORD", password)
     with pytest.raises(RuntimeError):
         main.init_db()
+
+
+def test_login_borra_sesiones_caducadas(client):
+    con = sqlite3.connect(main.DB_PATH)
+    con.execute("INSERT INTO sessions VALUES ('caducada', 1, 0)")
+    con.commit()
+    login(client)
+    assert con.execute("SELECT count(*) FROM sessions WHERE token_hash='caducada'").fetchone()[0] == 0
+    con.close()
+
+
+def test_login_actualiza_hash_antiguo(client):
+    from argon2 import PasswordHasher
+
+    weak = PasswordHasher(time_cost=1, memory_cost=8192)
+    con = sqlite3.connect(main.DB_PATH)
+    con.execute("UPDATE users SET password_hash=? WHERE email=?", (weak.hash(ADMIN_PASSWORD), ADMIN_EMAIL))
+    con.commit()
+    assert login(client).status_code == 200
+    new_hash = con.execute("SELECT password_hash FROM users WHERE email=?", (ADMIN_EMAIL,)).fetchone()[0]
+    con.close()
+    assert not main.ph.check_needs_rehash(new_hash)
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("true", True), ("TRUE", True), ("1", True), ("", True),
+    ("false", False), ("0", False), ("no", False), (" Off ", False),
+])
+def test_cookie_secure_admite_varios_valores(monkeypatch, value, expected):
+    import importlib
+
+    monkeypatch.setenv("ATLAS_COOKIE_SECURE", value)
+    try:
+        assert importlib.reload(main).COOKIE_SECURE is expected
+    finally:
+        monkeypatch.delenv("ATLAS_COOKIE_SECURE")
+        importlib.reload(main)
